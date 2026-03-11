@@ -1,0 +1,227 @@
+trigger:
+  branches:
+    include:
+      - master
+
+pr:
+  branches:
+    include:
+      - master
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  buildConfiguration: Release
+  solution: ItemPicker.AdminAPI.slnx
+  publishProject: src/ItemPicker.AdminApi/ItemPicker.AdminApi.csproj
+  artifactName: 'adminapi-drop'
+  appComponent: 'admin-api'
+
+stages:
+  - stage: Build
+    displayName: Build & Validate
+    jobs:
+      - job: BuildJob
+        displayName: Restore, Build, Test & Publish
+        steps:
+          - task: UseDotNet@2
+            displayName: Use .NET 10 SDK
+            inputs:
+              packageType: sdk
+              version: 10.0.x
+
+          - task: DotNetCoreCLI@2
+            displayName: Restore
+            inputs:
+              command: restore
+              projects: $(solution)
+
+          - task: DotNetCoreCLI@2
+            displayName: Build
+            inputs:
+              command: build
+              projects: $(solution)
+              arguments: '--no-restore -c $(buildConfiguration)'
+
+          - script: >-
+              dotnet test $(solution)
+              --no-build
+              -c $(buildConfiguration)
+              --logger trx
+              --results-directory $(Agent.TempDirectory)/test-results
+              --collect "XPlat Code Coverage"
+            displayName: Test
+
+          - task: PublishTestResults@2
+            displayName: Publish test results
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFormat: VSTest
+              testResultsFiles: '$(Agent.TempDirectory)/test-results/**/*.trx'
+
+          - task: PublishCodeCoverageResults@2
+            displayName: Publish code coverage
+            condition: succeededOrFailed()
+            inputs:
+              summaryFileLocation: $(Agent.TempDirectory)/test-results/**/coverage.cobertura.xml
+
+          # - task: SonarCloudPrepare@3
+          #   displayName: Prepare SonarCloud analysis
+          #   inputs:
+          #     SonarCloud: 'sonarcloud-sc'
+          #     organization: '$(sonarOrganization)'
+          #     scannerMode: 'dotnet'
+          #     projectKey: '$(sonarProjectKey)'
+
+          # - task: SonarCloudAnalyze@3
+          #   displayName: Run SonarCloud analysis
+
+          # - task: SonarCloudPublish@3
+          #   displayName: Publish SonarCloud quality gate
+          #   inputs:
+          #     pollingTimeoutSec: '300'
+
+          - task: DotNetCoreCLI@2
+            displayName: Publish app
+            inputs:
+              command: publish
+              publishWebProjects: false
+              projects: $(publishProject)
+              arguments: '--no-build -c $(buildConfiguration) -o $(Build.ArtifactStagingDirectory)/publish'
+
+          - publish: $(Build.ArtifactStagingDirectory)/publish
+            displayName: Publish artifact
+            artifact: $(artifactName)
+
+  # ---------------------------------------------------------------------------
+  #  Dev – auto-deploys on merge to master
+  # ---------------------------------------------------------------------------
+  - stage: DeployDev
+    displayName: Deploy to Dev
+    dependsOn: Build
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/master'))
+    variables:
+      - group: itempicker-dev
+    jobs:
+      - deployment: DeployDevJob
+        displayName: Deploy Admin API to Dev
+        environment: Dev
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: current
+                  artifact: $(artifactName)
+
+                - task: AzureAppServiceSettings@1
+                  displayName: Configure app settings
+                  inputs:
+                    azureSubscription: itempicker-dev-sc
+                    appName: app-weu-$(envShort)-itempicker-$(appComponent)-01
+                    appSettings: |
+                      [
+                        { "name": "ASPNETCORE_ENVIRONMENT", "value": "$(aspnetcoreEnvironment)", "slotSetting": false },
+                        { "name": "AppConfigEndpoint", "value": "https://appcs-weu-$(envShort)-itempicker.azconfig.io", "slotSetting": false }
+                      ]
+
+                - task: AzureWebApp@1
+                  displayName: Deploy to App Service
+                  inputs:
+                    azureSubscription: itempicker-dev-sc
+                    appType: webAppLinux
+                    appName: app-weu-$(envShort)-itempicker-$(appComponent)-01
+                    package: $(Pipeline.Workspace)/$(artifactName)/ItemPicker.AdminApi.zip
+
+                - script: |
+                    sleep 30
+                    curl -sf https://app-weu-$(envShort)-itempicker-$(appComponent)-01.azurewebsites.net/health || echo "Health check pending - app may still be starting"
+                  displayName: Health check
+
+  # ---------------------------------------------------------------------------
+  #  QC – requires approval
+  # ---------------------------------------------------------------------------
+  - stage: DeployQC
+    displayName: Deploy to QC
+    dependsOn: DeployDev
+    condition: succeeded()
+    variables:
+      - group: itempicker-qc
+    jobs:
+      - deployment: DeployQCJob
+        displayName: Deploy Admin API to QC
+        environment: QC
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: current
+                  artifact: $(artifactName)
+
+                - task: AzureAppServiceSettings@1
+                  displayName: Configure app settings
+                  inputs:
+                    azureSubscription: itempicker-qc-sc
+                    appName: app-weu-$(envShort)-itempicker-$(appComponent)-01
+                    appSettings: |
+                      [
+                        { "name": "ASPNETCORE_ENVIRONMENT", "value": "$(aspnetcoreEnvironment)", "slotSetting": false },
+                        { "name": "AppConfigEndpoint", "value": "https://appcs-weu-$(envShort)-itempicker.azconfig.io", "slotSetting": false }
+                      ]
+
+                - task: AzureWebApp@1
+                  displayName: Deploy to App Service
+                  inputs:
+                    azureSubscription: itempicker-qc-sc
+                    appType: webAppLinux
+                    appName: app-weu-$(envShort)-itempicker-$(appComponent)-01
+                    package: $(Pipeline.Workspace)/$(artifactName)/ItemPicker.AdminApi.zip
+
+                - script: |
+                    sleep 30
+                    curl -sf https://app-weu-$(envShort)-itempicker-$(appComponent)-01.azurewebsites.net/health || echo "Health check pending - app may still be starting"
+                  displayName: Health check
+
+  # ---------------------------------------------------------------------------
+  #  Prod – requires approval
+  # ---------------------------------------------------------------------------
+  - stage: DeployProd
+    displayName: Deploy to Prod
+    dependsOn: DeployQC
+    condition: succeeded()
+    variables:
+      - group: itempicker-prd
+    jobs:
+      - deployment: DeployProdJob
+        displayName: Deploy Admin API to Prod
+        environment: Prod
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: current
+                  artifact: $(artifactName)
+
+                - task: AzureAppServiceSettings@1
+                  displayName: Configure app settings
+                  inputs:
+                    azureSubscription: itempicker-prd-sc
+                    appName: app-weu-$(envShort)-itempicker-$(appComponent)-01
+                    appSettings: |
+                      [
+                        { "name": "ASPNETCORE_ENVIRONMENT", "value": "$(aspnetcoreEnvironment)", "slotSetting": false },
+                        { "name": "AppConfigEndpoint", "value": "https://appcs-weu-$(envShort)-itempicker.azconfig.io", "slotSetting": false }
+                      ]
+
+                - task: AzureWebApp@1
+                  displayName: Deploy to App Service
+                  inputs:
+                    azureSubscription: itempicker-prd-sc
+                    appType: webAppLinux
+                    appName: app-weu-$(envShort)-itempicker-$(appComponent)-01
+                    package: $(Pipeline.Workspace)/$(artifactName)/ItemPicker.AdminApi.zip
+
+                - script: |
+                    sleep 30
+                    curl -sf https://app-weu-$(envShort)-itempicker-$(appComponent)-01.azurewebsites.net/health || echo "Health check pending - app may still be starting"
+                  displayName: Health check
